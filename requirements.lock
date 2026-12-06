@@ -15,8 +15,24 @@ pygame==2.6.1
 opencv-python==4.11.0.86
 pillow==12.3.0
 
+# ===== ГОЛОСОВОЙ РЕЖИМ (wake word + VAD) =====
+openwakeword==0.4.0
+silero-vad==6.2.3
+
 # ===== GUI =====
 PyQt6==6.10.0
+PyQt6-WebEngine==6.10.0
+
+# ===== API И ИИ =====
+openai==3.31.0
+
+# ===== OCR, ВВОД, ШИФРОВАНИЕ =====
+pytesseract==0.3.13
+pyautogui==0.9.54
+cryptography==50.0.2
+
+# ===== СКРИНШОТЫ =====
+mss==10.2.0
 
 # ===== РАЗРАБОТКА / ТЕСТЫ (в CI) =====
 pytest==9.2.0

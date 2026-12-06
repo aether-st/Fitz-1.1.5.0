@@ -1177,7 +1177,6 @@ class TestEmulationAndSleep(IsolatedAutonomy, unittest.TestCase):
         self.assertFalse(res["ok"])
 
     def test_emulation_no_longer_needs_confirm(self):
-        from unittest.mock import patch
         self.autonomy.set_emulation(True)
         # Эмуляция больше не в DANGEROUS_ACTIONS — подтверждение не требуется
         r = self.autonomy.request_dangerous_action("click_at", "10,20")
@@ -1385,7 +1384,7 @@ class TestParseGoalTools(IsolatedAutonomy, unittest.TestCase):
         api = MagicMock(enabled=True)
         api.ask.return_value = '{"thought":"печатаем","tool":"type_text","arg":"привет"}'
         with patch("core.tools.type_text") as tt:
-            summary = task_runner.run_cycle("напиши привет", api=api)
+            task_runner.run_cycle("напиши привет", api=api)
         self.assertTrue(tt.called, "с флагом эмуляция выполняется сразу")
         self.assertFalse(self.autonomy.has_pending_confirm())
 
@@ -1546,7 +1545,13 @@ class TestSystemStatusAndHistory(unittest.TestCase):
                          "Что искать в истории?")
 
     def test_history_search_no_match(self):
-        out = self.system.handle("найди в истории zzqqxx_nomatch", None, None)
+        # Герметично: не зависим от data/chat_history.json в рабочей копии/CI
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "chat_history.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump([{"text": "привет", "is_user": True}], f)
+            out = self.system._search_chat_history("zzqqxx_nomatch", path=path)
         self.assertIn("нет совпадений", out)
 
 

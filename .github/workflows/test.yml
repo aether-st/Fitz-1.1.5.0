@@ -7,6 +7,35 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install pytest ruff PyQt6
-      - run: ruff check --select F401,F811,F841 $(git ls-files "*.py" | grep -v Fitz.AppDir)
-      - run: QT_QPA_PLATFORM=offscreen python -m pytest test_fitz.py -v
+
+      - name: Кеш pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-${{ hashFiles('requirements.lock') }}
+
+      # Системные библиотеки для headless Qt (PyQt6/WebEngine), portaudio (sounddevice) и OpenCV
+      - name: Системные библиотеки
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libportaudio2 libxkbcommon-x11-0 libnss3 \
+            libxcomposite1 libxdamage1 libxrandr2 libxtst6
+          sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
+
+      - name: Зависимости (requirements.lock)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock
+
+      - name: Линтер (ruff)
+        run: ruff check --select F401,F811,F841 $(git ls-files "*.py" | grep -v Fitz.AppDir)
+
+      - name: Smoke-тест импорта
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -c "import ui_pyqt, core.brain, core.tools, commands.system, commands.files, life.soul"
+
+      - name: Тесты
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest test_fitz.py test_scenarios.py -q

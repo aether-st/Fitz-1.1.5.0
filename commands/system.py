@@ -28,8 +28,9 @@ def _run(cmd: list, timeout: float = 5) -> str:
         return str(e)
 
 
-def _search_chat_history(query: str, limit: int = 10) -> str:
-    path = os.path.join("data", "chat_history.json")
+def _search_chat_history(query: str, limit: int = 10, path: str | None = None) -> str:
+    # path можно передать явно (тесты), иначе берём штатный data/chat_history.json
+    path = path or os.path.join("data", "chat_history.json")
     if not os.path.exists(path):
         return "История чата пуста."
     try:

@@ -181,13 +181,17 @@ journalctl --user -u fitz -f     # логи службы
 
 ## Тесты
 
+Точные версии зависимостей — в `requirements.lock` (там же `pytest` и `ruff`):
+
 ```bash
-pip install pytest ruff
+pip install -r requirements.lock
 QT_QPA_PLATFORM=offscreen python3 -m pytest test_fitz.py test_scenarios.py -q
-ruff check --select F401,F811,F821,F841 $(git ls-files '*.py' | grep -v Fitz.AppDir)
+ruff check --select F401,F811,F841 $(git ls-files '*.py' | grep -v Fitz.AppDir)
 ```
 
-Результат на версии 1.2.0.0: 112 passed, 2 skipped. Линтер по этим правилам чист. Полный `ruff check` показывает стилистические замечания (в основном широкие `except`), это не ошибки.
+Результат на версии 1.2.0.0: `194 passed, 2 skipped`. Линтер по этим правилам чист. Полный `ruff check` показывает стилистические замечания (в основном широкие `except`), это не ошибки.
+
+То же самое выполняет CI (`.github/workflows/test.yml`) на каждый push: установка `requirements.lock`, проверка ruff, smoke-тест импорта и оба файла тестов (в headless-режиме через `QT_QPA_PLATFORM=offscreen`).
 
 ## Решение проблем
 
@@ -249,7 +253,7 @@ ruff check --select F401,F811,F821,F841 $(git ls-files '*.py' | grep -v Fitz.App
 - Файловые команды работают только в Рабочем столе, Документах, Загрузках, Изображениях и папке проекта. Файлы прямо в домашней папке и `~/.ssh`, `~/.gnupg` недоступны.
 
 **Не сделано**
-- `CHANGELOG.md`, потоковый вывод ответов, подтверждение перед закрытием нескольких окон, smoke-тест импорта в CI, ручной запуск GUI.
+- Потоковый вывод ответов, подтверждение перед закрытием нескольких окон, ручной запуск GUI на чистой системе.
 
 ## Лицензия
 

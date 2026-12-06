@@ -14,6 +14,10 @@ pygame
 opencv-python
 pillow
 
+# ===== GUI (PyQt6 + WebEngine для окна Haru) =====
+PyQt6
+PyQt6-WebEngine
+
 # ===== OCR И ЗРЕНИЕ =====
 pytesseract
 cryptography
