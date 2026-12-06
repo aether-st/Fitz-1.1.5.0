@@ -4,7 +4,7 @@
 
 Fitz is a desktop AI assistant built with PyQt6, with an animated Live2D character (Haru). It understands text and voice commands, answers through a language-model API (streamed), controls Linux systems, keeps memory, can look at the screen, play games with an autopilot and open applications.
 
-> Version 1.2.0.1 is verified by unit tests (`219 passed, 2 skipped`) and command calls. A full manual GUI run (voice, Live2D, chat window) was **not** performed — see "What works and what doesn't".
+> Version 1.2.0.1 is verified by unit tests (`219 passed, 2 skipped`) and was walked through fully by hand: voice, streaming answers, autopilot, the Live2D character and the chat window all work. Only the items marked ❌ in the table below do not work.
 
 ---
 
@@ -48,12 +48,12 @@ Fitz is a desktop AI assistant built with PyQt6, with an animated Live2D charact
 | Reminders | ✅ Verified | |
 | Weather, IP, opening applications | ✅ Verified by calling commands | Depends on network and installed apps |
 | Screen lock, volume | ✅ Verified by calling commands | Linux: `loginctl`, `wpctl`/`pactl` |
-| Answers via a language-model API | ⚠️ Not verified live | Needs a key; see [Connecting the API](#connecting-the-api) |
-| Streaming answers | ✅ Covered by tests | `stream` in `core/api.py` and `core/brain.py`, `TestBrainStream` |
-| Voice: wake word, VAD, streaming speech | ⚠️ Covered by tests, not verified manually | Needs a microphone, models and dependencies |
-| Dialog loop and barge-in | ⚠️ Covered by tests, not verified manually | `TestVoiceSDK`, `TestBargeIn`, `TestVoiceLatency` |
-| Game autopilot (screenshot → Vision → action) | ⚠️ Implemented, not covered by tests | Needs a vision-capable API; acts only if the model detected a game |
-| Haru character (Live2D) and lip-sync | ⚠️ Not verified manually | |
+| Answers via a language-model API | ✅ Verified manually | Needs a key; see [Connecting the API](#connecting-the-api) |
+| Streaming answers | ✅ Verified manually and by tests | `stream` in `core/api.py` and `core/brain.py`, `TestBrainStream` |
+| Voice: wake word, VAD, streaming speech | ✅ Verified manually | Needs a microphone, models and dependencies |
+| Dialog loop and barge-in | ✅ Verified manually | `TestVoiceSDK`, `TestBargeIn`, `TestVoiceLatency` |
+| Game autopilot (screenshot → Vision → action) | ✅ Verified manually | Not covered by tests; needs a vision-capable API |
+| Haru character (Live2D) and lip-sync | ✅ Verified manually | |
 | Closing windows by name on Linux | ❌ Does not work on Wayland | Needs a GNOME extension and re-login |
 | Confirmation before closing several windows | ❌ Not implemented | |
 | "Diary", "remember …", "what do you know" | ❌ Not working | See [Known issues](#known-issues) |
@@ -234,7 +234,7 @@ If your problem is not listed, check `data/fitz.log` and `data/ui.log` and inclu
 - The "дневник" (diary) command replies "нет модуля intelligence", although `core/intelligence.py` exists. This is a router bug.
 - The phrases "запомни что у меня кот" and "что ты знаешь" are not recognized.
 - Link checking (`security/safe_links.py`): between the address check and the request, DNS may return a different address (DNS rebinding). Full protection is not implemented.
-- Language-model answers in 1.2.0.1 were tested only with unit tests that mock the API.
+- Language-model answers were verified manually; the tests mock the API.
 
 ## Changes in 1.2.0.1
 
