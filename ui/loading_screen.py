@@ -2,7 +2,9 @@
 ui/loading_screen.py — Живой экран загрузки с фразами, советами и анимацией.
 """
 import random
+from pathlib import Path
 from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve
+from PyQt6.QtGui import QPixmap
 from core.version import __version__
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QGraphicsOpacityEffect
@@ -48,9 +50,19 @@ class LoadingScreen(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.setSpacing(20)
 
-        # Логотип с пульсацией
-        self.logo = QLabel("🛡️")
-        self.logo.setStyleSheet("font-size: 120px;")
+        # Логотип с пульсацией: картинка из assets/logo.png, эмодзи — только запасной вариант
+        self.logo = QLabel()
+        logo_path = Path(__file__).resolve().parent.parent / "assets" / "logo.png"
+        logo_pixmap = QPixmap(str(logo_path))
+        if logo_pixmap.isNull():
+            self.logo.setText("🛡️")
+            self.logo.setStyleSheet("font-size: 120px;")
+        else:
+            self.logo.setPixmap(logo_pixmap.scaled(
+                260, 260,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ))
         self.logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.logo)
         

@@ -34,6 +34,3 @@ live2d/
 cleanyourtv/
 projects/novel_assets/
 replace_gal.py
-
-# Байтовая копия assets/logo.png; код (ui_pyqt.py) использует assets/logo.png
-assets/fitz_logo.png
