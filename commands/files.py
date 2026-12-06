@@ -31,19 +31,25 @@ DOMAIN_ZONES = {
     ".online", ".site", ".store", ".tech", ".space", ".website",
 }
 
-# ===== ИЗВЕСТНЫЕ ПРИЛОЖЕНИЯ =====
+# ===== ИЗВЕСТНЫЕ ПРИЛОЖЕНИЯ: несколько кандидатов на имя =====
+# Значение — список команд по приоритету; берём первую установленную.
 KNOWN_APPS = {
-    "steam": "steam",
-    "браузер": "firefox",
-    "firefox": "firefox",
-    "chrome": "google-chrome",
-    "код": "code",
-    "vscode": "code",
-    "терминал": "gnome-terminal",
-    "telegram": "telegram-desktop",
-    "discord": "discord",
-    "музыка": "rhythmbox",
-    "видео": "vlc",
+    "steam": ["steam", "/snap/bin/steam"],
+    "браузер": ["firefox", "google-chrome", "chromium", "chromium-browser", "brave-browser"],
+    "browser": ["firefox", "google-chrome", "chromium", "chromium-browser", "brave-browser"],
+    "интернет": ["firefox", "google-chrome", "chromium", "chromium-browser", "brave-browser"],
+    "firefox": ["firefox", "/snap/bin/firefox"],
+    "chrome": ["google-chrome", "google-chrome-stable"],
+    "chromium": ["chromium", "chromium-browser"],
+    "код": ["code", "codium", "code-insiders"],
+    "vscode": ["code", "codium", "code-insiders"],
+    "терминал": ["ptyxis", "gnome-terminal", "konsole", "xterm", "alacritty"],
+    "telegram": ["telegram-desktop", "/snap/bin/telegram-desktop"],
+    "discord": ["discord", "/snap/bin/discord"],
+    "музыка": ["rhythmbox", "spotify"],
+    "видео": ["vlc"],
+    "файлы": ["nautilus", "dolphin", "thunar", "pcmanfm", "nemo"],
+    "проводник": ["nautilus", "dolphin", "thunar", "pcmanfm", "nemo"],
 }
 
 # ===== ЗАЩИТА ОТ PATH TRAVERSAL (вынесено в core/utils.py) =====
@@ -237,12 +243,19 @@ def handle(text, memory, core):
 
         # 1. Проверяем, не приложение ли это
         if target in KNOWN_APPS:
-            app_cmd = KNOWN_APPS[target]
-            try:
-                subprocess.Popen([app_cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return f"🚀 Запускаю приложение: {target}"
-            except Exception as e:
-                return f"⚠️ Не удалось запустить {target}: {e}"
+            candidates = KNOWN_APPS[target]
+            if isinstance(candidates, str):
+                candidates = [candidates]
+            for cmd in candidates:
+                found = shutil.which(cmd)
+                if not found:
+                    continue
+                try:
+                    subprocess.Popen([found], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return f"🚀 Запускаю приложение: {target} ({os.path.basename(found)})"
+                except Exception as e:
+                    return f"⚠️ Не удалось запустить {target}: {e}"
+            return f"⚠️ Приложение '{target}' не найдено. Проверь установку."
 
         # 2. Если это URL — открываем в браузере
         if _is_url(raw_target):

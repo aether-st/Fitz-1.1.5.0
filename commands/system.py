@@ -4,6 +4,7 @@ system.py — Системные команды: время, дата, мони�
 """
 import json
 import os
+import re
 import time
 import platform
 import subprocess
@@ -61,6 +62,12 @@ def _dir_size_mb(path: str) -> float:
 
 def handle(text, memory, core):
     low = text.lower().strip()
+
+    # ===== ЗАПУСТИ / ВЫПОЛНИ КОМАНДУ (безопасный белый список) =====
+    m = re.match(r"^(?:запусти|выполни)\s+команду\s+(.+)$", text.strip(), re.IGNORECASE)
+    if m:
+        from core.tools import run_command
+        return run_command(m.group(1).strip())
 
     # ===== ВРЕМЯ =====
     if low in ("время", "сколько время", "который час", "время сейчас"):

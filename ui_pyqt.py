@@ -322,6 +322,10 @@ def start_local_server(ready_event: threading.Event):
 class FitzApp(QMainWindow):
     voice_text_signal = pyqtSignal(str)
     add_message_signal = pyqtSignal(str, str, bool)
+    # Потоковый ответ голосового режима: один пузырь, в который дописываются фразы.
+    stream_reply_start_signal = pyqtSignal(str)
+    stream_reply_chunk_signal = pyqtSignal(str)
+    stream_reply_end_signal = pyqtSignal()
     set_emotion_signal = pyqtSignal(str)
     typing_signal = pyqtSignal(bool)
     progress_signal = pyqtSignal(int, str)
@@ -362,6 +366,10 @@ class FitzApp(QMainWindow):
         self.brain = None
         self.voice = None
         self.wake = None
+        self.voice_mode = None          # VoiceDialogLoop: ожидание → диалог → озвучка
+        self.voice_mode_thread = None   # фоновый поток голосового режима
+        self.voice_mode_active = False
+        self._reply_bubble = None       # пузырь чата для потокового ответа
         self.soul = None
         self.awareness = None
         self.initiative = None
@@ -383,6 +391,9 @@ class FitzApp(QMainWindow):
 
         self.voice_text_signal.connect(self._process)
         self.add_message_signal.connect(self._add_message)
+        self.stream_reply_start_signal.connect(self._stream_reply_start)
+        self.stream_reply_chunk_signal.connect(self._stream_reply_chunk)
+        self.stream_reply_end_signal.connect(self._stream_reply_end)
         self.set_emotion_signal.connect(self._set_emotion)
         self.typing_signal.connect(self._set_typing)
         self.progress_signal.connect(self._set_progress)
@@ -390,7 +401,7 @@ class FitzApp(QMainWindow):
         self.finish_loading_signal.connect(self._finish_loading)
         self.finish_close_signal.connect(self._finish_close)
 
-        icon_path = "assets/sphere.gif" if os.path.exists("assets/sphere.gif") else "sphere.gif"
+        icon_path = "assets/logo.png" if os.path.exists("assets/logo.png") else "assets/sphere.gif"
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
@@ -402,6 +413,20 @@ class FitzApp(QMainWindow):
         self.setCentralWidget(self.loading_screen)
         self.loading_screen.set_progress(0, "Подготовка...")
         threading.Thread(target=self._load_core, daemon=True).start()
+
+    def _preload_voice_models(self):
+        """Прогревает TTS, Silero VAD и GigaAM в фоне (вызывается один раз при старте)."""
+        try:
+            if self.voice:
+                self.voice.warmup()          # первый синтез дороже следующих
+                self.voice.preload_stt()     # GigaAM ~4 с холодной загрузки
+        except Exception as e:
+            log(f"⚠️ прогрев голоса: {e}")
+        try:
+            from core import voice_sdk
+            voice_sdk.SileroVADRecorder().warmup()
+        except Exception as e:
+            log(f"⚠️ прогрев VAD: {e}")
 
     def _start_speech_watcher(self):
         """Шлёт в Godot «talk», пока голос говорит, и «calm» после. Опрос 10 раз в секунду.
@@ -485,12 +510,25 @@ class FitzApp(QMainWindow):
         self.progress_signal.emit(50, "Загрузка голоса...")
         with self._core_lock:
             self.voice = Voice()
+        # Потоковая озвучка (core/voice_sdk.StreamingTTS) говорит этим голосом по умолчанию
+        try:
+            from core import voice_sdk as _voice_sdk
+            _voice_sdk.set_default_voice(self.voice)
+        except Exception:
+            log("Пропущено: не удалось зарегистрировать голос для потоковой озвучки")
+        # Прогрев моделей в фоне: TTS, VAD и GigaAM должны быть в памяти
+        # до первой команды, иначе первый ответ ждёт ~4–5 с холодного старта.
+        threading.Thread(target=self._preload_voice_models, name="voice-preload",
+                         daemon=True).start()
         self._start_speech_watcher()
 
         self.progress_signal.emit(75, "Загрузка слуха...")
         with self._core_lock:
             self.wake = WakeWordDetector()
-            self.wake.start()
+            # Старый детектор (Vosk + GigaAM) нужен только когда новый
+            # голосовой режим выключен — иначе они делят микрофон и дублируют «Фитц».
+            if not self.voice_mode_active:
+                self.wake.start()
 
         self.progress_signal.emit(90, "Настройка души...")
         with self._core_lock:
@@ -609,6 +647,25 @@ class FitzApp(QMainWindow):
         copy_btn.clicked.connect(self._copy_all)
         input_layout.addWidget(copy_btn)
 
+        # 🎙 Голосовой режим: ожидание «Фитц» → диалог → потоковая озвучка
+        self.voice_mode_btn = QPushButton("🎙")
+        self.voice_mode_btn.setFixedSize(40, 40)
+        self.voice_mode_btn.setToolTip("Голосовой режим (Ctrl+Shift+V): ждёт «Фитц»/«Атлас», "
+                                       "слушает команду, отвечает голосом")
+        self.voice_mode_btn.setStyleSheet("""
+            QPushButton {
+                background-color: rgba(26, 26, 46, 0.7);
+                color: #00ff88; border: 1px solid #0a5a3a;
+                border-radius: 8px; font-size: 16px;
+            }
+            QPushButton:hover {
+                background-color: #2a3a5e;
+                border: 1px solid #00ff88;
+            }
+        """)
+        self.voice_mode_btn.clicked.connect(self._toggle_voice_mode)
+        input_layout.addWidget(self.voice_mode_btn)
+
         stop_auto_btn = QPushButton("⏹")
         stop_auto_btn.setFixedSize(40, 40)
         stop_auto_btn.setToolTip("Остановить автономный режим")
@@ -670,6 +727,7 @@ class FitzApp(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+M"), self, lambda: self._process("включи музыку"))
         QShortcut(QKeySequence("Ctrl+Shift+T"), self, lambda: self._process("тишина"))
         QShortcut(QKeySequence("Ctrl+Shift+R"), self, self._reread_last_file)
+        QShortcut(QKeySequence("Ctrl+Shift+V"), self, self._toggle_voice_mode)
         QShortcut(QKeySequence("Ctrl+Return"), self, self._send)
         QShortcut(QKeySequence("Escape"), self, lambda: self.entry.clear())
 
@@ -1071,6 +1129,37 @@ class FitzApp(QMainWindow):
         for sender, text, is_user in getattr(self, "_pending_messages", []):
             self.chat.add_message(sender, text, is_user)
         self._pending_messages = []
+
+    # ==================================================================
+    # Потоковый ответ в чат (голосовой режим): один пузырь, дописываем фразы
+    # ==================================================================
+    def _stream_reply_start(self, sender):
+        self._reply_bubble = None
+        if not hasattr(self, "chat") or self.chat is None:
+            return
+        try:
+            self._reply_bubble = self.chat.add_message(sender, "", False)
+        except Exception as e:
+            log(f"⚠️ не удалось создать пузырь потокового ответа: {e}")
+            self._reply_bubble = None
+
+    def _stream_reply_chunk(self, chunk):
+        """Дописывает фразу в пузырь, не затирая уже показанный текст."""
+        if not chunk:
+            return
+        bubble = getattr(self, "_reply_bubble", None)
+        if bubble is not None and hasattr(bubble, "append_text"):
+            bubble.append_text(chunk)
+            try:
+                self.chat.scroll_to_bottom()
+            except Exception:
+                pass
+            return
+        # Пузыря нет (чат ещё не готов) — текст всё равно не теряем.
+        self._add_message("🛡️ Фитц", chunk, False)
+
+    def _stream_reply_end(self):
+        self._reply_bubble = None
     def _send(self):
         text = self.entry.text().strip()
         self.entry.clear()
@@ -1133,6 +1222,19 @@ class FitzApp(QMainWindow):
             # ===== ПОДТВЕРЖДЕНИЕ ОПАСНОГО ДЕЙСТВИЯ — самый первый чек, до нейросети =====
             from core import autonomy as _autonomy
             low_text = text.lower().strip()
+
+            # ===== ГОЛОСОВОЙ РЕЖИМ: ожидание имени → диалог → озвучка =====
+            if low_text in ("включи голосовой режим", "голосовой режим",
+                            "режим диалога", "включи режим диалога"):
+                self._start_voice_mode()
+                self.typing_signal.emit(False)
+                return
+            if low_text in ("выключи голосовой режим", "стоп голосовой режим",
+                            "выключи режим диалога", "отключи голосовой режим"):
+                self._stop_voice_mode()
+                self.typing_signal.emit(False)
+                return
+
             if low_text in ("да", "нет", "yes", "no") and _autonomy.has_pending_confirm():
                 if low_text in ("да", "yes"):
                     reply = _autonomy.resolve_confirm("да")
@@ -1501,9 +1603,236 @@ class FitzApp(QMainWindow):
             if text.strip():
                 self.voice_text_signal.emit(text)
         try:
-            self.voice.listen_continuous(on_voice, wake_detector=self.wake)
+            self.voice.listen_continuous(
+                on_voice, wake_detector=self.wake,
+                # Пока новый голосовой режим активен, старый цикл молчит.
+                should_listen=lambda: not self.voice_mode_active,
+            )
         except Exception as e:
             log(f"❌ Ошибка в _voice_loop: {e}")
+
+    # ==================================================================
+    # Голосовой режим: ожидание «Фитц» → диалог → потоковая озвучка
+    # ==================================================================
+    _VOICE_BTN_ON = """
+        QPushButton {
+            background-color: #0a3a2a; color: #00ff88;
+            border: 1px solid #00ff88; border-radius: 8px; font-size: 16px;
+        }
+    """
+    _VOICE_BTN_OFF = """
+        QPushButton {
+            background-color: rgba(26, 26, 46, 0.7);
+            color: #00ff88; border: 1px solid #0a5a3a;
+            border-radius: 8px; font-size: 16px;
+        }
+        QPushButton:hover {
+            background-color: #2a3a5e; border: 1px solid #00ff88;
+        }
+    """
+
+    def _toggle_voice_mode(self):
+        """🎙, Ctrl+Shift+V или «включи/выключи голосовой режим»."""
+        if self.voice_mode_active:
+            return self._stop_voice_mode()
+        return self._start_voice_mode()
+
+    def _start_voice_mode(self):
+        """Поднимает фоновый поток из трёх режимов (микрофон остаётся открытым)."""
+        if self.voice_mode_active:
+            self.add_message_signal.emit("🎙️ Голос", "Голосовой режим уже включён.", False)
+            return False
+
+        from core import voice_sdk, wake_word
+        engine = wake_word.make_wake_engine()
+        if engine is None:
+            self.add_message_signal.emit(
+                "🎙️ Голос",
+                "Голосовой режим недоступен: нет движка распознавания имени. "
+                "Положи модель openWakeWord в data/models/wake_word/ (*.onnx) "
+                "или Vosk-модель в data/models/vosk/.",
+                False)
+            return False
+
+        # VAD для barge-in — отдельный экземпляр, чтобы не сбивать состояние
+        # VAD, который пишет команду.
+        self._barge_recorder = voice_sdk.SileroVADRecorder(threshold=0.6)
+
+        loop = voice_sdk.VoiceDialogLoop(
+            engine,
+            recorder=voice_sdk.SileroVADRecorder(),
+            stt_fn=self._transcribe_voice,
+            # Потоковый STT: GigaAM распознаёт прямо по массиву, пока идёт запись
+            asr_fn=self._transcribe_audio,
+            on_speech_start=self._warm_stt,
+            think_fn=self._voice_reply_stream,
+            speak_fn=(self.voice.speak if self.voice else None),
+            on_state=self._on_voice_mode_state,
+            on_text=lambda t: self.add_message_signal.emit("🎤", f"«{t}»", True),
+            # Текст ответа идёт в чат параллельно с озвучкой (по предложениям).
+            on_reply_start=self._voice_reply_start,
+            on_reply=self._voice_reply_chunk,
+            on_reply_end=self._voice_reply_end,
+            # Barge-in: пока Фитц говорит, микрофон слушает — можно перебить.
+            is_speaking=(lambda: bool(getattr(self.voice, "is_speaking", False))
+                         if self.voice else None),
+            stop_speaking=(self.voice.stop_speaking if self.voice else None),
+            barge_probe=self._barge_recorder.prob,
+            on_barge_in=self._on_barge_in,
+        )
+        # Микрофон один. Сначала помечаем режим активным: старый цикл слуха
+        # увидит флаг и перестанет трогать микрофон. Потом останавливаем старый
+        # детектор — дальше устройство держит VoiceDialogLoop.
+        self.voice_mode_active = True
+        with self._core_lock:
+            if self.wake is not None:
+                try:
+                    self.wake.pause()   # закрывает поток старого детектора
+                    self.wake.reset()   # забываем возможное «зависшее» срабатывание
+                except Exception:
+                    log("Пропущено: не удалось остановить старый wake-детектор; продолжаю")
+
+        self.voice_mode = loop
+        self.voice_mode_thread = threading.Thread(
+            target=self._run_voice_mode, args=(loop,), name="voice-mode", daemon=True)
+        self.voice_mode_thread.start()
+        if getattr(self, "voice_mode_btn", None):
+            self.voice_mode_btn.setStyleSheet(self._VOICE_BTN_ON)
+        self.add_message_signal.emit(
+            "🎙️ Голос",
+            "Голосовой режим включён. Скажи «Фитц» или «Атлас», затем команду.\n"
+            "Выключить: Ctrl+Shift+V или «выключи голосовой режим».",
+            False)
+        return True
+
+    def _run_voice_mode(self, loop):
+        try:
+            # Прогреваем VAD для barge-in в фоне, чтобы первая же реплика
+            # могла быть перебита (загрузка модели ~5 с).
+            probe = getattr(self, "_barge_recorder", None)
+            if probe is not None:
+                probe.load_model()
+            loop.run()
+        except Exception as e:
+            log(f"❌ Ошибка голосового режима: {e}")
+        finally:
+            if self.voice_mode is loop:
+                self.voice_mode_active = False
+                self.voice_mode = None
+                # Режим завершился сам (ошибка/конец кадров) — возвращаем старый детектор,
+                # иначе он остался бы на паузе навсегда.
+                with self._core_lock:
+                    if self.wake is not None:
+                        try:
+                            self.wake.reset()
+                            self.wake.resume()
+                        except Exception:
+                            log("Пропущено: не удалось вернуть старый wake-детектор; продолжаю")
+
+    def _stop_voice_mode(self):
+        # Сначала отпускаем флаг: старый цикл слуха снова получит микрофон,
+        # затем будим старый детектор и сбрасываем стёртое срабатывание.
+        self.voice_mode_active = False
+        loop, self.voice_mode = self.voice_mode, None
+        if loop is not None:
+            loop.stop()
+        with self._core_lock:
+            if self.wake is not None:
+                try:
+                    self.wake.reset()
+                    self.wake.resume()
+                except Exception:
+                    log("Пропущено: не удалось вернуть старый wake-детектор; продолжаю")
+        if getattr(self, "voice_mode_btn", None):
+            self.voice_mode_btn.setStyleSheet(self._VOICE_BTN_OFF)
+        self.add_message_signal.emit("🎙️ Голос", "Голосовой режим выключен.", False)
+        return False
+
+    def _on_voice_mode_state(self, state):
+        value = getattr(state, "value", state)
+        if value == "waiting":
+            return  # возврат в ожидание имени не засоряем чат
+        names = {"dialog": "слушаю команду", "speaking": "отвечаю"}
+        self.add_message_signal.emit(
+            "🎙️ Голос", f"Режим: {names.get(value, value)}", False)
+
+    # --- текст ответа в чат (вызывается из потока голосового режима) ---
+    def _voice_reply_start(self):
+        self.stream_reply_start_signal.emit("🛡️ Фитц")
+
+    def _voice_reply_chunk(self, sentence):
+        self.stream_reply_chunk_signal.emit(sentence)
+
+    def _voice_reply_end(self):
+        self.stream_reply_end_signal.emit()
+
+    def _on_barge_in(self):
+        """Пользователь перебил Фитца — сообщаем в чат (вызывается из потока режима)."""
+        self.add_message_signal.emit("🎙️ Голос", "Перебил — слушаю новую команду.", False)
+
+    def _transcribe_voice(self, wav_path):
+        """STT для записанной фразы — GigaAM, как в обычном голосовом цикле."""
+        if not self.voice:
+            return ""
+        try:
+            return self.voice._gigaam_recognize(wav_path, wake_detector=self.wake) or ""
+        except Exception as e:
+            log(f"⚠️ STT голосового режима: {e}")
+            return ""
+
+    def _transcribe_audio(self, audio):
+        """Потоковый STT: распознаём массив, не дожидаясь конца записи и без WAV."""
+        if not self.voice:
+            return ""
+        try:
+            return self.voice.recognize_audio(audio, wake_detector=self.wake) or ""
+        except Exception as e:
+            log(f"⚠️ потоковый STT: {e}")
+            return ""
+
+    def _warm_stt(self):
+        """Началась речь — гарантируем, что модель уже в памяти."""
+        try:
+            if self.voice and self.voice._gigaam is None:
+                self.voice.preload_stt()
+        except Exception as e:
+            log(f"⚠️ прогрев STT по речи: {e}")
+
+    def _voice_reply_stream(self, text):
+        """
+        Ответ голосом. Сначала пробуем инструменты/команды («открой браузер»,
+        «запусти команду ls», «который час») — они не должны уходить в болтовню.
+        Если это не команда — потоковый ответ API.
+        """
+        try:
+            cmd = process_command(text, self.memory, self.brain)
+            if isinstance(cmd, dict) and cmd.get("response"):
+                log(f"голосовая команда: «{text[:60]}» → {str(cmd['response'])[:80]!r}")
+
+                def _cmd_reply():
+                    yield cmd["response"]
+
+                return _cmd_reply()
+        except Exception as e:
+            log(f"⚠️ голосовая команда не сработала: {e}")
+
+        api = getattr(self.brain, "api", None)
+        # Потоковый ответ через Brain: тот же контекст и личность, что в текстовом чате,
+        # и первое предложение уходит в TTS, пока модель пишет остальное.
+        if self.brain is not None and hasattr(self.brain, "ask_stream"):
+            try:
+                return self.brain.ask_stream(text)
+            except Exception as e:
+                log(f"⚠️ brain.ask_stream: {e}")
+        if api is not None and getattr(api, "enabled", False):
+            return api.ask_stream(text)
+
+        def _plain():
+            reply = self.brain.ask(text) if self.brain else ""
+            if reply:
+                yield reply
+
+        return _plain()
 
     def _stop_autonomy(self):
         """Красная кнопка ⏹: выключает автономный режим и сообщает в чат."""
@@ -1892,6 +2221,10 @@ class FitzApp(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    # Иконка для панели задач
+    icon_path = "assets/logo.png"
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
     window = FitzApp()
     window.show()
     sys.exit(app.exec())

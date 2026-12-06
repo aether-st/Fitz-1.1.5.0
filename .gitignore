@@ -26,3 +26,14 @@ godot_client/.godot/
 
 # Модель Haru: лицензия Live2D не разрешает перераспространение, не публикуем
 live2d/
+
+# Посторонние локальные проекты и разовые скрипты — не часть Фитца:
+# cleanyourtv — отдельный проект ~950 МБ (внутри venv),
+# projects/novel_assets — арт визуальной новеллы ~7 МБ,
+# replace_gal.py — разовый скрипт с личными путями
+cleanyourtv/
+projects/novel_assets/
+replace_gal.py
+
+# Байтовая копия assets/logo.png; код (ui_pyqt.py) использует assets/logo.png
+assets/fitz_logo.png

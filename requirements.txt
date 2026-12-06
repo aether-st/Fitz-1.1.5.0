@@ -10,6 +10,8 @@ torch
 torchaudio
 numpy
 pygame
+openwakeword
+silero-vad
 # playsound          # fallback для звуков (если pygame не нужен)
 opencv-python
 pillow

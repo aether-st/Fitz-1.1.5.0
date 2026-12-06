@@ -1,10 +1,10 @@
-# Fitz 1.2.0.0
+# Fitz 1.2.0.1
 
 🌐 [Русский](README.md) · English
 
-Fitz is a desktop AI assistant built with PyQt6, with an animated Live2D character (Haru). It understands text commands, answers through a language-model API, controls Linux systems, keeps memory, can look at the screen and open applications.
+Fitz is a desktop AI assistant built with PyQt6, with an animated Live2D character (Haru). It understands text and voice commands, answers through a language-model API (streamed), controls Linux systems, keeps memory, can look at the screen, play games with an autopilot and open applications.
 
-> Version 1.2.0.0 is verified by unit tests and command calls. A full manual GUI run (voice, Live2D, chat window) was **not** performed for this version — see "Not verified".
+> Version 1.2.0.1 is verified by unit tests (`219 passed, 2 skipped`) and command calls. A full manual GUI run (voice, Live2D, chat window) was **not** performed — see "What works and what doesn't".
 
 ---
 
@@ -20,7 +20,7 @@ Fitz is a desktop AI assistant built with PyQt6, with an animated Live2D charact
 - [Tests](#tests)
 - [Troubleshooting](#troubleshooting)
 - [Known issues](#known-issues)
-- [Changes in 1.2.0.0](#changes-in-1200)
+- [Changes in 1.2.0.1](#changes-in-1201)
 
 ---
 
@@ -32,6 +32,9 @@ Fitz is a desktop AI assistant built with PyQt6, with an animated Live2D charact
 - **Network:** weather, your external IP address, link checks.
 - **Chat history search:** "найди в истории <word>".
 - **Memory and knowledge:** stored in `data/brain.json` and `data/intelligence.db`.
+- **Voice (`core/voice_sdk.py`):** wake word "Фитц" (openwakeword), phrase recording until silence (Silero VAD), streaming speech by sentence, a dialog loop (wait → dialog → speech) and barge-in.
+- **Streaming answers:** API text arrives as it is generated, so speech does not wait for the whole reply (`core/api.py`, `core/brain.py`).
+- **Game autopilot (`core/game_autopilot.py`):** "автопилот вкл" starts a loop of screenshot → Vision API → action.
 - **Haru character:** Live2D model in a window, reacts to speech (lip-sync).
 - **Settings:** theme, opacity, character size, API connection — in the settings window.
 
@@ -45,10 +48,12 @@ Fitz is a desktop AI assistant built with PyQt6, with an animated Live2D charact
 | Reminders | ✅ Verified | |
 | Weather, IP, opening applications | ✅ Verified by calling commands | Depends on network and installed apps |
 | Screen lock, volume | ✅ Verified by calling commands | Linux: `loginctl`, `wpctl`/`pactl` |
-| Answers via a language-model API | ⚠️ Not verified | Needs a key; see [Connecting the API](#connecting-the-api) |
-| Voice (recognition and speech) | ⚠️ Not verified manually | Needs a microphone and dependencies |
+| Answers via a language-model API | ⚠️ Not verified live | Needs a key; see [Connecting the API](#connecting-the-api) |
+| Streaming answers | ✅ Covered by tests | `stream` in `core/api.py` and `core/brain.py`, `TestBrainStream` |
+| Voice: wake word, VAD, streaming speech | ⚠️ Covered by tests, not verified manually | Needs a microphone, models and dependencies |
+| Dialog loop and barge-in | ⚠️ Covered by tests, not verified manually | `TestVoiceSDK`, `TestBargeIn`, `TestVoiceLatency` |
+| Game autopilot (screenshot → Vision → action) | ⚠️ Implemented, not covered by tests | Needs a vision-capable API; acts only if the model detected a game |
 | Haru character (Live2D) and lip-sync | ⚠️ Not verified manually | |
-| Streaming answers | ❌ Not implemented | Planned |
 | Closing windows by name on Linux | ❌ Does not work on Wayland | Needs a GNOME extension and re-login |
 | Confirmation before closing several windows | ❌ Not implemented | |
 | "Diary", "remember …", "what do you know" | ❌ Not working | See [Known issues](#known-issues) |
@@ -162,6 +167,9 @@ Example phrases. Case does not matter. Most phrases are in Russian, as the assis
 | блокировка | Locks the screen |
 | громче / тише | Volume |
 | камера | Camera status |
+| автопилот вкл / автопилот выкл | Starts / stops the game autopilot |
+| автопилот статус | Autopilot state |
+| автопилот интервал 2 | Seconds between autopilot steps |
 | помощь | List of commands |
 
 ## Project structure
@@ -171,7 +179,10 @@ Example phrases. Case does not matter. Most phrases are in Russian, as the assis
 | `ui_pyqt.py` | Entry point, main window |
 | `ui/` | Windows: chat, settings, Haru, logs, loading |
 | `commands/` | Command handlers (system, files, network, security) |
+| `commands/autopilot_cmd.py` | Commands "автопилот вкл/выкл/статус/интервал" |
 | `core/` | Core: API, memory, voice, logging, utilities |
+| `core/voice_sdk.py` | Voice SDK: Silero VAD, streaming speech, dialog loop |
+| `core/game_autopilot.py` | Game autopilot: screenshot → Vision API → action |
 | `life/` | Character, autosave, initiative |
 | `vision/` | Camera and screenshots |
 | `security/` | Link checks (`safe_links.py`) |
@@ -188,7 +199,7 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest test_fitz.py test_scenarios.py -q
 ruff check --select F401,F811,F821,F841 $(git ls-files '*.py' | grep -v Fitz.AppDir)
 ```
 
-Result for version 1.2.0.0: 112 passed, 2 skipped. The linter with these rules is clean. The full `ruff check` shows style findings (mostly broad `except` clauses), not errors.
+Result for version 1.2.0.1: `219 passed, 2 skipped`. The linter with these rules is clean. The full `ruff check` shows style findings (mostly broad `except` clauses), not errors.
 
 ## Troubleshooting
 
@@ -223,11 +234,21 @@ If your problem is not listed, check `data/fitz.log` and `data/ui.log` and inclu
 - The "дневник" (diary) command replies "нет модуля intelligence", although `core/intelligence.py` exists. This is a router bug.
 - The phrases "запомни что у меня кот" and "что ты знаешь" are not recognized.
 - Link checking (`security/safe_links.py`): between the address check and the request, DNS may return a different address (DNS rebinding). Full protection is not implemented.
-- Language-model answers in 1.2.0.0 were tested only with unit tests that mock the API.
+- Language-model answers in 1.2.0.1 were tested only with unit tests that mock the API.
 
-## Changes in 1.2.0.0
+## Changes in 1.2.0.1
 
 **Added**
+- Voice SDK (`core/voice_sdk.py`): phrase recording until silence via Silero VAD,
+  streaming speech by sentence, a dialog loop (wait → dialog → speech) on a single
+  microphone thread, and barge-in.
+- Wake word "Фитц" via openwakeword.
+- Streaming language-model answers (`stream` in `core/api.py` and `core/brain.py`):
+  text and speech arrive while the model is still generating.
+- Game autopilot (`core/game_autopilot.py`, `commands/autopilot_cmd.py`) with
+  "автопилот вкл / выкл / статус / интервал N".
+- Command tools restored: `run_command` whitelist (`mkdir` allowed, `rm` blocked),
+  browser alias in `open_app`, the `start` route.
 - System status command (CPU, RAM, API key without its value, `data/` size, DLC).
 - Chat history search.
 - Separate logs per module.

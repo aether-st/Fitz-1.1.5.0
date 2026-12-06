@@ -66,6 +66,10 @@ class ChatBubble(QFrame):
             font-size: {font_size}px; font-family: Arial; background: transparent;
         """)
         layout.addWidget(text_label)
+
+        # Нужны для потокового ответа: дописываем текст, не затирая предыдущий.
+        self.text_label = text_label
+        self._text = text or ""
         
         if is_user:
             self.setStyleSheet(f"""
@@ -80,6 +84,18 @@ class ChatBubble(QFrame):
             self.setStyleSheet(f"""
                 QFrame {{ background-color: {theme['bubble_fitz']}; border: 1px solid {border}; border-radius: {radius}px; border-top-left-radius: 2px; }}
             """)
+
+    def append_text(self, chunk: str) -> None:
+        """Дописывает кусок потокового ответа, сохраняя уже показанный текст."""
+        if not chunk:
+            return
+        self._text += chunk
+        self.text_label.setText(self._text)
+        self.updateGeometry()
+
+    def text(self) -> str:
+        """Весь текст пузыря (для истории и проверок)."""
+        return self._text
 
 
 class ChatWidget(QWidget):
@@ -153,9 +169,13 @@ class ChatWidget(QWidget):
         anim.start()
         wrapper._anim = anim  # чтобы не удалился сборщиком мусора
         
-        QTimer.singleShot(50, lambda: self.scroll.verticalScrollBar().setValue(
-            self.scroll.verticalScrollBar().maximum()
-        ))
+        self.scroll_to_bottom()
+        return bubble
+
+    def scroll_to_bottom(self):
+        """Прокручивает чат вниз (вызывается и при потоковом дописывании текста)."""
+        bar = self.scroll.verticalScrollBar()
+        QTimer.singleShot(50, lambda: bar.setValue(bar.maximum()))
 
     def show_typing(self):
         if self._typing_wrapper:

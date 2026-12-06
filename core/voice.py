@@ -60,6 +60,8 @@ class Voice:
         self._queue = queue.Queue()
         self._stop_worker = False
         self._gigaam = None
+        # Barge-in: прерывание текущей озвучки по речи пользователя.
+        self._interrupt = threading.Event()
 
         self._init_engine()
         self._start_worker()
@@ -150,8 +152,37 @@ class Voice:
                 return
             time.sleep(0.05)
 
+    def stop_speaking(self) -> int:
+        """
+        Прерывает озвучку (barge-in): глушит текущий звук и чистит очередь фраз.
+        Возвращает, сколько фраз снято из очереди.
+        """
+        self._interrupt.set()
+        drained = 0
+        while True:
+            try:
+                self._queue.get_nowait()
+                drained += 1
+            except queue.Empty:
+                break
+        try:
+            if sd is not None:
+                sd.stop()
+        except Exception as e:
+            _log.debug("stop_speaking: sd.stop пропущен (%r)", e)
+        self.is_speaking = False
+        self.current_volume = 0.0
+        self.last_speech_end = time.time()
+        _log.info("voice: stop_speaking, снято из очереди: %d", drained)
+        return drained
+
     def _speak_now(self, text: str, pitch: str = "high", rate: str = "medium"):
         _t0 = time.time()
+        if self._interrupt.is_set():
+            # Фразу отменили до начала — просто сбрасываем флаг.
+            self._interrupt.clear()
+            _log.info("voice: фраза отменена до начала (barge-in)")
+            return
         try:
             if not text or not text.strip():
                 _log.info("voice drop: пустой текст в _speak_now")
@@ -196,6 +227,15 @@ class Voice:
                     total = len(audio)
                     pos = 0
                     while pos < total:
+                        if self._interrupt.is_set():
+                            # Barge-in: пользователь заговорил — гасим звук.
+                            try:
+                                _sd.stop()
+                            except Exception as e:
+                                _log.debug("barge-in sd.stop пропущен (%r)", e)
+                            _log.info("voice: озвучка прервана на %.1f%%",
+                                     100.0 * pos / max(total, 1))
+                            break
                         chunk = audio[pos:pos+chunk_size]
                         if len(chunk) == 0:
                             break
@@ -204,12 +244,13 @@ class Voice:
                         pos += chunk_size
                         time.sleep(0.05)
 
-                    try:
-                        while _sd.get_stream().active:
-                            time.sleep(0.05)
-                        time.sleep(0.15)
-                    except Exception:
-                        _log.debug("пропущено в core/voice.py (строка 204)")
+                    if not self._interrupt.is_set():
+                        try:
+                            while _sd.get_stream().active:
+                                time.sleep(0.05)
+                            time.sleep(0.15)
+                        except Exception:
+                            _log.debug("пропущено в core/voice.py (строка 204)")
 
                     self.current_volume = 0.0
 
@@ -226,11 +267,15 @@ class Voice:
         except Exception as e:
             print(f"⚠️ Ошибка озвучки: {e}")
         finally:
-            time.sleep(0.2)
+            interrupted = self._interrupt.is_set()
+            self._interrupt.clear()
+            if not interrupted:
+                time.sleep(0.2)
             self.is_speaking = False
             self.current_volume = 0.0
             self.last_speech_end = time.time()
-            _log.info("voice finish: %d симв., %.2f с", len(text or ""), time.time() - _t0)
+            _log.info("voice finish: %d симв., %.2f с%s", len(text or ""), time.time() - _t0,
+                      " (прервано)" if interrupted else "")
 
     def _normalize(self, text: str) -> str:
         if not text:
@@ -284,28 +329,76 @@ class Voice:
             return False
         return True
 
-    def _gigaam_recognize(self, wav_path: str, wake_detector=None) -> str:
+    def warmup(self) -> bool:
+        """
+        Прогрев TTS: первый синтез заметно дороже последующих, поэтому делаем
+        его на старте, а не на первой фразе пользователя.
+        """
+        if self.engine_type != "silero" or self.model is None:
+            return False
+        try:
+            self.model.apply_tts(text="<speak>привет</speak>", speaker=self.speaker,
+                                 sample_rate=self.sample_rate)
+            _log.info("TTS прогрет")
+            return True
+        except Exception as e:
+            _log.warning("TTS warmup упал: %r", e)
+            return False
+
+    def preload_stt(self) -> bool:
+        """Загружает GigaAM заранее: холодная загрузка ~4 с уходит со старта."""
+        if self._gigaam is not None:
+            return True
         try:
             import onnx_asr
-            model = None
-            lock = None
-            if wake_detector and hasattr(wake_detector, "gigaam") and wake_detector.gigaam:
-                model = wake_detector.gigaam
-                lock = getattr(wake_detector, "gigaam_lock", None)
-            elif self._gigaam is not None:
-                model = self._gigaam
-            else:
-                print("🔄 Загружаю GigaAM для команд...")
-                self._gigaam = onnx_asr.load_model("gigaam-v3-rnnt")
-                model = self._gigaam
-                print("✅ GigaAM для команд готова")
+            _t0 = time.time()
+            self._gigaam = onnx_asr.load_model("gigaam-v3-rnnt")
+            _log.info("GigaAM предзагружена за %.1f с", time.time() - _t0)
+            return True
+        except Exception as e:
+            _log.warning("не удалось предзагрузить GigaAM: %r", e)
+            return False
 
+    def _stt_model(self, wake_detector=None):
+        """Возвращает (модель, lock) — общую с wake-детектором, если она уже загружена."""
+        import onnx_asr
+        if wake_detector is not None and getattr(wake_detector, "gigaam", None):
+            return wake_detector.gigaam, getattr(wake_detector, "gigaam_lock", None)
+        if self._gigaam is None:
+            self._gigaam = onnx_asr.load_model("gigaam-v3-rnnt")
+        return self._gigaam, None
+
+    def recognize_audio(self, audio, sample_rate: int = 16000, wake_detector=None) -> str:
+        """
+        Распознаёт массив float32 напрямую (без записи WAV) — основа потокового STT:
+        модель можно запускать на накопленном аудио, пока запись ещё идёт.
+        """
+        try:
+            import numpy as np
+            model, lock = self._stt_model(wake_detector)
+            arr = np.asarray(audio, dtype=np.float32)
+            if arr.size == 0:
+                return ""
+            if lock:
+                with lock:
+                    text = model.recognize(arr, sample_rate=sample_rate)
+            else:
+                text = model.recognize(arr, sample_rate=sample_rate)
+            if isinstance(text, list):
+                text = " ".join(text)
+            return (text or "").strip()
+        except Exception as e:
+            _log.warning("recognize_audio: %r", e)
+            return ""
+
+    def _gigaam_recognize(self, wav_path: str, wake_detector=None) -> str:
+        try:
+            model, lock = self._stt_model(wake_detector)
             if lock:
                 with lock:
                     text = model.recognize(wav_path)
             else:
                 text = model.recognize(wav_path)
-
             if isinstance(text, list):
                 text = " ".join(text)
             return (text or "").strip()
@@ -313,7 +406,15 @@ class Voice:
             print(f"⚠️ GigaAM ошибка: {e}")
             return ""
 
-    def listen_continuous(self, callback, wake_detector=None):
+    def listen_continuous(self, callback, wake_detector=None, should_listen=None):
+        """
+        Старый цикл слуха: ждёт wake-word, затем пишет и распознаёт команду.
+
+        should_listen — необязательный предикат: пока он возвращает False
+        (например, включён новый голосовой режим VoiceDialogLoop), цикл
+        не трогает микрофон и детектор, чтобы два детектора не дрались
+        за устройство и не дублировали команды.
+        """
         if sd is None:
             print("⚠️ Слух недоступен: нет sounddevice.")
             return
@@ -397,7 +498,14 @@ class Voice:
 
         while not self._stop_worker:
             if wake_detector is not None:
+                # Новый голосовой режим владеет микрофоном — старый цикл молчит.
+                if should_listen is not None and not should_listen():
+                    time.sleep(0.2)
+                    continue
                 if not wake_detector.wait_for_wake(timeout=0.5):
+                    continue
+                # Режим мог включиться, пока ждали срабатывания: не перехватываем имя.
+                if should_listen is not None and not should_listen():
                     continue
                 wake_detector.reset()
                 wake_detector.pause()
@@ -460,7 +568,10 @@ class Voice:
                     if not got_text:
                         print("⚠️ Все попытки исчерпаны")
                 finally:
-                    wake_detector.resume()
+                    # Не будим старый детектор, если микрофоном уже владеет
+                    # новый голосовой режим.
+                    if should_listen is None or should_listen():
+                        wake_detector.resume()
             else:
                 if not self._can_listen():
                     time.sleep(0.15)

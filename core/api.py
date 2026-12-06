@@ -56,6 +56,22 @@ class API:
         if not self.enabled:
             return self._offline_fallback(prompt)
 
+        text = "".join(self.ask_stream(prompt, context=context, max_tokens=max_tokens,
+                                       temperature=temperature, model=model)).strip()
+        return text if text else "Я не понял. Повтори проще."
+
+    def ask_stream(self, prompt: str, context: list = None,
+                   max_tokens: int = 800, temperature: float = 0.6,
+                   model: str = None):
+        """
+        То же, что ask(), но отдаёт ответ кусками (генератор) — для потоковой озвучки:
+        первое предложение можно озвучить, не дожидаясь конца ответа.
+        При ошибке отдаёт один кусок с текстом ошибки.
+        """
+        if not self.enabled:
+            yield self._offline_fallback(prompt)
+            return
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -85,14 +101,16 @@ class API:
                 stream=True,
             )
         except requests.exceptions.Timeout:
-            return "⏳ Слишком долго думаю. Попробуй короче."
+            yield "⏳ Слишком долго думаю. Попробуй короче."
+            return
         except Exception as e:
-            return f"⚠️ Ошибка сети: {e}"
+            yield f"⚠️ Ошибка сети: {e}"
+            return
 
         if resp.status_code != 200:
-            return f"⚠️ Сервер ответил {resp.status_code}."
+            yield f"⚠️ Сервер ответил {resp.status_code}."
+            return
 
-        full = []
         try:
             for line in resp.iter_lines():
                 if not line:
@@ -108,15 +126,12 @@ class API:
                     delta = chunk["choices"][0].get("delta", {})
                     piece = delta.get("content")
                     if piece:
-                        full.append(piece)
+                        yield piece
                 except Exception:
                     _log.debug("пропущено в core/api.py (строка 109)")
                     continue
         except Exception as e:
-            return f"⚠️ Ошибка чтения потока: {e}"
-
-        text = "".join(full).strip()
-        return text if text else "Я не понял. Повтори проще."
+            yield f"⚠️ Ошибка чтения потока: {e}"
 
     # ---------- локальный fallback (без API) ----------
     def _offline_fallback(self, text: str) -> str:

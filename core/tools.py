@@ -72,12 +72,17 @@ def open_app(name: str) -> str:
     apps = {
         "steam": ["steam", "/snap/bin/steam", "flatpak run com.valvesoftware.Steam"],
         "firefox": ["firefox", "/snap/bin/firefox"],
-        "браузер": ["firefox", "google-chrome", "chromium-browser"],
+        "браузер": ["firefox", "google-chrome", "chromium", "chromium-browser", "brave-browser"],
+        "browser": ["firefox", "google-chrome", "chromium", "chromium-browser", "brave-browser"],
+        "интернет": ["firefox", "google-chrome", "chromium", "chromium-browser", "brave-browser"],
         "chrome": ["google-chrome", "google-chrome-stable", "/snap/bin/chromium"],
+        "chromium": ["chromium", "chromium-browser", "/snap/bin/chromium"],
         "код": ["code", "codium", "code-insiders"],
         "vscode": ["code", "codium", "code-insiders"],
         "терминал": ["ptyxis", "gnome-terminal", "konsole", "xterm", "alacritty"],
         "блокнот": ["gedit", "gnome-text-editor"],
+        "файлы": ["nautilus", "dolphin", "thunar", "pcmanfm", "nemo"],
+        "проводник": ["nautilus", "dolphin", "thunar", "pcmanfm", "nemo"],
         "telegram": ["telegram-desktop", "/snap/bin/telegram-desktop"],
         "discord": ["discord", "/snap/bin/discord"],
         "spotify": ["spotify", "/snap/bin/spotify"],
@@ -347,8 +352,13 @@ def rewrite_file(path: str, language: str) -> str:
 
 
 # ===== 10. RUN COMMAND =====
-_SAFE_COMMANDS = frozenset({"ls", "pwd", "echo", "cat", "grep", "whoami", "date", "uptime",
-                            "uname", "df", "du", "head", "tail", "wc", "sort", "uniq"})
+_SAFE_COMMANDS = frozenset({
+    "ls", "pwd", "echo", "cat", "grep", "whoami", "date", "uptime",
+    "uname", "df", "du", "head", "tail", "wc", "sort", "uniq",
+    # Безопасные утилиты для работы с проектом (без изменения содержимого)
+    "mkdir", "touch", "stat", "file", "which", "realpath", "basename",
+    "dirname", "printf", "cut", "tr", "sha256sum", "md5sum", "nproc", "free",
+})
 
 
 def run_command(cmd: str) -> str:
@@ -613,13 +623,26 @@ def type_text(text: str) -> str:
 
 
 def press_key(key: str) -> str:
-    """Нажимает клавишу. Без подтверждения."""
+    """Нажимает клавишу (скан-коды через ydotool). Без подтверждения."""
     if not key:
         return "⚠️ Укажи клавишу."
+    # Игровые клавиши → скан-коды (нажатие+отпускание)
+    key_map = {
+        "w": "17", "a": "30", "s": "31", "d": "32",
+        "space": "57", "escape": "1", "esc": "1", "enter": "28",
+        "up": "103", "down": "108", "left": "105", "right": "106",
+        "e": "18", "r": "19", "f": "33", "q": "16",
+        "shift": "42", "ctrl": "29", "alt": "56",
+        "1": "2", "2": "3", "3": "4", "4": "5", "5": "6",
+    }
+    k = key.lower().strip()
+    code = key_map.get(k)
+    if not code:
+        return f"⚠️ Неизвестная клавиша '{key}'. Используй WASD, SPACE, ESC, ENTER..."
     try:
         if _SYSTEM == "Windows":
             import pyautogui
-            pyautogui.press(key)
+            pyautogui.press(k)
             return f"⌨ Клавиша '{key}' нажата."
         elif _SYSTEM == "Linux":
             from core import linux_env
@@ -627,10 +650,67 @@ def press_key(key: str) -> str:
             if reason:
                 _tlog.warning("press_key: %s", reason)
                 return f"⚠️ {reason}"
-            ok, err = _ydotool(["key", key])
+            # ydotool key <code>:1 <code>:0 — нажать и отпустить
+            ok, err = _ydotool(["key", f"{code}:1", f"{code}:0"])
             if ok:
-                return f"⌨ Клавиша '{key}' нажата через ydotool."
+                return f"⌨ Клавиша '{key}' (скан-код {code}) нажата через ydotool."
             return f"⚠️ Клавиша не нажата: {err}"
         return f"⚠️ Нажатие клавиш не поддерживается на {_SYSTEM}."
+    except Exception as e:
+        return f"⚠️ Ошибка: {e}"
+
+
+def click_mouse(button: str = "LMB") -> str:
+    """Клик ЛКМ/ПКМ/средняя через ydotool. button = LMB | RMB | MIDDLE."""
+    b = button.strip().upper()
+    btn_map = {"LMB": "0xC0 0x00", "LEFT": "0xC0 0x00",
+               "RMB": "0xC1 0x00", "RIGHT": "0xC1 0x00",
+               "MIDDLE": "0xC2 0x00", "MMB": "0xC2 0x00"}
+    codes = btn_map.get(b)
+    if not codes:
+        return f"⚠️ Неизвестная кнопка '{button}'. Используй LMB, RMB или MIDDLE."
+    try:
+        if _SYSTEM == "Linux":
+            from core import linux_env
+            reason = linux_env.input_unavailable_reason()
+            if reason:
+                return f"⚠️ {reason}"
+            ok, err = _ydotool(["click", *codes.split()])
+            if ok:
+                return f"🖱 Клик {b} через ydotool."
+            return f"⚠️ Клик не выполнен: {err}"
+        if _SYSTEM == "Windows":
+            import pyautogui
+            if b in ("RMB", "RIGHT"):
+                pyautogui.rightClick()
+            else:
+                pyautogui.click()
+            return f"🖱 Клик {b}."
+        return f"⚠️ Клик мышью не поддерживается на {_SYSTEM}."
+    except Exception as e:
+        return f"⚠️ Ошибка клика: {e}"
+
+
+def move_mouse(dx: str, dy: str) -> str:
+    """Относительное движение мыши через ydotool mousemove_relative."""
+    try:
+        dx, dy = int(dx), int(dy)
+    except (ValueError, TypeError):
+        return "⚠️ dx и dy должны быть целыми числами (например, 100 -50)."
+    try:
+        if _SYSTEM == "Linux":
+            from core import linux_env
+            reason = linux_env.input_unavailable_reason()
+            if reason:
+                return f"⚠️ {reason}"
+            ok, err = _ydotool(["mousemove_relative", "--", str(dx), str(dy)])
+            if ok:
+                return f"🖱 Мышь сдвинута на ({dx}, {dy}) через ydotool."
+            return f"⚠️ Движение мыши не выполнено: {err}"
+        if _SYSTEM == "Windows":
+            import pyautogui
+            pyautogui.moveRel(dx, dy)
+            return f"🖱 Мышь сдвинута на ({dx}, {dy})."
+        return f"⚠️ Движение мыши не поддерживается на {_SYSTEM}."
     except Exception as e:
         return f"⚠️ Ошибка: {e}"

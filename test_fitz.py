@@ -1603,3 +1603,561 @@ class TestMisleadingLogMessage(unittest.TestCase):
     def test_skip_messages_describe_action(self):
         src = (Path(__file__).parent / "ui_pyqt.py").read_text(encoding="utf-8")
         self.assertGreaterEqual(src.count("Пропущено: не удалось"), 6)
+
+
+# ======================================================================
+# ТЕСТЫ: голосовой режим (core/wake_word.py, core/voice_sdk.py)
+# ======================================================================
+class _FakeWakeEngine:
+    """Движок-заглушка: подтверждает имя на N-м кадре."""
+
+    def __init__(self, trigger_at=1):
+        self.trigger_at = trigger_at
+        self.fed = 0
+        self.resets = 0
+
+    def feed(self, frame):
+        self.fed += 1
+        return self.fed >= self.trigger_at
+
+    def reset(self):
+        self.resets += 1
+
+
+class TestWakeWord(unittest.TestCase):
+    def test_openwakeword_unavailable_without_models(self):
+        """Без своих .onnx openWakeWord считается недоступным (грациозная деградация)."""
+        from core import wake_word
+        engine = wake_word.OpenWakeWordEngine(model_paths=[])
+        self.assertFalse(engine.available)
+        self.assertFalse(engine.feed(b"\x00" * 2560))
+
+    def test_listen_for_wake_word_detects_name_and_respects_stop(self):
+        """listen_for_wake_word() возвращает True на «Фитц»/«Атлас» и уважает stop_event."""
+        import threading
+        from core import wake_word
+
+        engine = _FakeWakeEngine(trigger_at=3)
+        self.assertTrue(wake_word.listen_for_wake_word(
+            engine=engine,
+            frame_source=lambda: iter([b"\x00\x00" * 1280] * 10),
+            timeout=1.0,
+        ))
+        self.assertEqual(engine.fed, 3, "после срабатывания кадры больше не читаем")
+
+        # Источник кончился без имени — False, без зависания.
+        self.assertFalse(wake_word.listen_for_wake_word(
+            engine=_FakeWakeEngine(trigger_at=99),
+            frame_source=lambda: iter([b"\x00\x00" * 1280] * 3),
+            timeout=1.0,
+        ))
+
+        # Внешняя остановка: кадры не читаем вообще.
+        stop = threading.Event()
+        stop.set()
+        stopped = _FakeWakeEngine()
+        self.assertFalse(wake_word.listen_for_wake_word(
+            engine=stopped, frame_source=lambda: iter([b"x"] * 10),
+            timeout=1.0, stop_event=stop,
+        ))
+        self.assertEqual(stopped.fed, 0)
+
+
+class TestVoiceSDK(unittest.TestCase):
+    """Silero VAD, потоковая озвучка и три режима диалога — без микрофона и моделей."""
+
+    def test_record_until_silence_writes_wav_after_speech(self):
+        """VAD пишет речь и останавливается на тишине, а без речи отдаёт пусто."""
+        import wave
+        import numpy as np
+        from core import voice_sdk
+
+        silence = np.zeros(voice_sdk.VAD_FRAME, dtype=np.int16).tobytes()
+        speech = (np.ones(voice_sdk.VAD_FRAME, dtype=np.int16) * 3000).tobytes()
+
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        out = os.path.join(tmpdir.name, "cmd.wav")
+
+        probs = iter([0.0] * 3 + [0.9] * 4 + [0.0] * 10)
+        result = voice_sdk.record_until_silence(
+            path=out,
+            frame_source=lambda: iter([silence] * 3 + [speech] * 4 + [silence] * 10),
+            prob_fn=lambda frame: next(probs, 0.0),
+            silence_ms=64, min_speech_ms=64, max_seconds=5.0,
+        )
+        self.assertEqual(result, out)
+        with wave.open(result, "rb") as wf:
+            self.assertGreater(wf.getnframes(), 4 * voice_sdk.VAD_FRAME,
+                               "речь должна попасть в файл вместе с паддингом")
+
+        # Тишина: речи не было — файла нет.
+        quiet_probs = iter([0.0] * 20)
+        self.assertEqual(voice_sdk.record_until_silence(
+            path=os.path.join(tmpdir.name, "empty.wav"),
+            frame_source=lambda: iter([silence] * 20),
+            prob_fn=lambda frame: next(quiet_probs, 0.0),
+            silence_ms=64, min_speech_ms=64, max_seconds=5.0,
+        ), "")
+
+        # STT уже есть — вместо пути возвращается текст.
+        text_probs = iter([0.9] * 4 + [0.0] * 6)
+        self.assertEqual(voice_sdk.record_until_silence(
+            path=os.path.join(tmpdir.name, "stt.wav"),
+            frame_source=lambda: iter([speech] * 4 + [silence] * 6),
+            prob_fn=lambda frame: next(text_probs, 0.0),
+            transcribe_fn=lambda path: "включи музыку",
+            silence_ms=64, min_speech_ms=64, max_seconds=5.0,
+        ), "включи музыку")
+
+    def test_streaming_tts_speaks_sentences_as_they_arrive(self):
+        """Озвучка идёт по предложениям сразу, не дожидаясь полного текста."""
+        from core import voice_sdk
+
+        spoken = []
+        tts = voice_sdk.StreamingTTS(speak_fn=spoken.append)
+
+        self.assertEqual(tts.feed("Привет, создатель."), [],
+                         "без пробела после точки фраза ещё копится")
+        self.assertEqual(tts.feed(" Как дела?"), ["Привет, создатель."])
+        self.assertEqual(tts.feed(" Всё хорошо!"), ["Как дела?"])
+        self.assertEqual(tts.feed(" Пока"), ["Всё хорошо!"])
+        self.assertEqual(tts.flush(), ["Пока"])
+        self.assertEqual(spoken, ["Привет, создатель.", "Как дела?", "Всё хорошо!", "Пока"])
+
+        # Поток от API: куски озвучиваются по мере поступления.
+        streamed = []
+        chunks = ["Секунду. ", "Уже ", "готово. ", "Проверяю диск."]
+        said = voice_sdk.speak_streaming(iter(chunks), speak_fn=streamed.append)
+        self.assertEqual(said, ["Секунду.", "Уже готово.", "Проверяю диск."])
+        self.assertEqual(streamed, said)
+
+    def test_voice_mode_loop_cycles_wait_dialog_speak(self):
+        """Цикл режимов: ожидание имени → диалог → озвучка → снова ожидание."""
+        from core import voice_sdk
+
+        states, spoken = [], []
+        engine = _FakeWakeEngine(trigger_at=1)
+        loop = voice_sdk.VoiceDialogLoop(
+            engine,
+            frame_source=lambda: iter([b"a" * 1024] * 50),
+            record_fn=lambda: "привет фитц",
+            think_fn=lambda text: "Привет! Как дела? Я тут.",
+            speak_fn=spoken.append,
+        )
+        loop.on_state = states.append
+
+        self.assertEqual(loop.run(max_cycles=1), 1)
+        self.assertEqual([s for s in states], [
+            voice_sdk.VoiceMode.WAITING,
+            voice_sdk.VoiceMode.DIALOG,
+            voice_sdk.VoiceMode.SPEAKING,
+            voice_sdk.VoiceMode.WAITING,
+        ])
+        self.assertTrue(engine.resets, "после срабатывания детектор имени сбрасывается")
+        self.assertEqual(spoken, ["Привет!", "Как дела?", "Я тут."],
+                         "ответ озвучен по предложениям")
+        self.assertTrue(loop.stopped)
+
+    def test_voice_mode_sends_reply_text_to_chat_alongside_tts(self):
+        """Ответ уходит в чат по предложениям — параллельно с озвучкой, без потерь."""
+        from core import voice_sdk
+
+        chat, spoken, events, order = [], [], [], []
+        loop = voice_sdk.VoiceDialogLoop(
+            None,
+            frame_source=lambda: iter([b"a" * 1024] * 20),
+            record_fn=lambda: "расскажи шутку",
+            think_fn=lambda text: "Купил шляпу. Она была великовата. Теперь ношу на голове.",
+            speak_fn=lambda sentence: (order.append(("tts", sentence)), spoken.append(sentence)),
+            on_reply_start=lambda: events.append("start"),
+            on_reply=lambda sentence: (order.append(("chat", sentence)), chat.append(sentence)),
+            on_reply_end=lambda: events.append("end"),
+        )
+
+        self.assertEqual(loop.run(max_cycles=1), 1)
+        expected = ["Купил шляпу.", "Она была великовата.", "Теперь ношу на голове."]
+        self.assertEqual(chat, expected, "каждая фраза ответа попала в чат")
+        self.assertEqual(spoken, expected, "и каждая фраза озвучена")
+        self.assertEqual(events, ["start", "end"], "чат получает рамки одного сообщения")
+        self.assertEqual([kind for kind, _ in order], ["chat", "tts"] * 3,
+                         "текст показывается до озвучки этой же фразы")
+
+    def test_voice_mode_shows_reply_text_without_tts(self):
+        """Даже без голосового движка текст ответа не теряется — он идёт в чат."""
+        from core import voice_sdk
+
+        chat = []
+        loop = voice_sdk.VoiceDialogLoop(
+            None,
+            frame_source=lambda: iter([b"a" * 1024] * 20),
+            record_fn=lambda: "привет",
+            think_fn=lambda text: "Привет. Я на связи.",
+            speak_fn=None,
+            on_reply=chat.append,
+        )
+        self.assertEqual(loop.run(max_cycles=1), 1)
+        self.assertEqual(chat, ["Привет.", "Я на связи."])
+
+
+class TestLegacyWakeLoopGuard(unittest.TestCase):
+    """Старый цикл слуха не должен трогать микрофон, пока активен голосовой режим."""
+
+    @staticmethod
+    def _bare_voice():
+        """Voice без загрузки моделей и без рабочего потока озвучки."""
+        import queue
+        from core.voice import Voice
+
+        v = Voice.__new__(Voice)
+        v._stop_worker = False
+        v.is_speaking = False
+        v._queue = queue.Queue()
+        v.last_speech_end = 0.0
+        v.current_volume = 0.0
+        return v
+
+    class _FakeWake:
+        device = None
+
+        def __init__(self, calls, hit=False):
+            self.calls = calls
+            self.hit = hit
+
+        def wait_for_wake(self, timeout=None):
+            self.calls.append("wait")
+            return self.hit
+
+        def reset(self):
+            self.calls.append("reset")
+
+        def pause(self):
+            self.calls.append("pause")
+
+        def resume(self):
+            self.calls.append("resume")
+
+    def test_legacy_loop_is_silent_while_voice_mode_active(self):
+        """should_listen() == False → ни ожидания имени, ни записи, ни pause/resume."""
+        from unittest.mock import patch
+
+        voice = self._bare_voice()
+        calls = []
+
+        def stop_now():
+            voice._stop_worker = True
+            return False  # новый голосовой режим владеет микрофоном
+
+        with patch("core.voice.sd") as sd:
+            voice.listen_continuous(lambda text: calls.append(text),
+                                    wake_detector=self._FakeWake(calls),
+                                    should_listen=stop_now)
+
+        self.assertEqual(calls, [], "старый цикл не должен трогать детектор и микрофон")
+        self.assertFalse(sd.InputStream.called, "поток микрофона не открывается")
+
+    def test_legacy_loop_still_waits_when_voice_mode_off(self):
+        """should_listen() == True → прежнее поведение: цикл ждёт имя."""
+        from unittest.mock import patch
+
+        voice = self._bare_voice()
+        calls = []
+        guard_checks = {"n": 0}
+
+        def still_on():
+            guard_checks["n"] += 1
+            if guard_checks["n"] > 2:
+                voice._stop_worker = True
+            return True
+
+        with patch("core.voice.sd"):
+            voice.listen_continuous(lambda text: calls.append(text),
+                                    wake_detector=self._FakeWake(calls, hit=False),
+                                    should_listen=still_on)
+
+        self.assertIn("wait", calls, "при выключенном голосовом режиме старый цикл работает")
+        self.assertNotIn("reset", calls, "без срабатывания имя не сбрасывается")
+
+
+# ======================================================================
+# ТЕСТЫ: инструменты Фитца (open_app, run_command, read_file)
+# ======================================================================
+class TestToolsRestored(unittest.TestCase):
+    """Инструменты реально подключены: промпт, белый список, роутинг команд."""
+
+    def test_active_prompt_lists_tools(self):
+        """Активный системный контекст знает про инструменты, а не только про характер."""
+        from core.brain import Brain
+        brain = Brain(path="data/brain.json")
+        ctx = brain._build_system_context("открой браузер")
+        for tool in ("open_app", "run_command", "read_file", "search_web", "take_screenshot"):
+            self.assertIn(tool, ctx, f"инструмент {tool} пропал из промпта")
+        self.assertIn("не могу", ctx.lower(), "нет запрета на «я не могу открыть»")
+
+    def test_run_command_whitelist_has_mkdir_and_blocks_rm(self):
+        from core.tools import run_command
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "sub")
+            res = run_command(f"mkdir -p {target}")
+            self.assertFalse(res.startswith("⛔"), f"mkdir должен быть разрешён: {res!r}")
+            self.assertTrue(os.path.isdir(target), "mkdir должен реально создать каталог")
+        self.assertTrue(run_command("rm -rf /").startswith("⛔"),
+                        "rm не должен быть разрешён в безопасном run_command")
+
+    def test_open_app_knows_browser_alias(self):
+        """open_app('браузер') запускает найденный браузер, а не падает."""
+        from unittest.mock import patch
+        from core import tools
+        with patch("core.tools.shutil.which",
+                   side_effect=lambda c: "/usr/bin/firefox" if c == "firefox" else None):
+            with patch("core.tools.subprocess.Popen") as popen:
+                result = tools.open_app("браузер")
+        self.assertTrue(popen.called, "браузер должен быть запущен")
+        self.assertEqual(popen.call_args[0][0], ["/usr/bin/firefox"])
+        self.assertIn("браузер", result)
+
+    def test_start_command_route_is_wired(self):
+        """«запусти команду …» доходит до run_command, а не в болтовню."""
+        from commands import system as system_cmd
+        res = system_cmd.handle("запусти команду whoami", None, None)
+        self.assertIsInstance(res, str)
+        self.assertFalse(res.startswith("⛔"), f"whoami должен быть разрешён: {res!r}")
+        self.assertFalse(res.startswith("⚠️ Укажи команду"), "команда не распознана")
+
+    def test_start_command_blocks_dangerous(self):
+        from commands import system as system_cmd
+        self.assertTrue(system_cmd.handle("запусти команду rm -rf /", None, None).startswith("⛔"))
+
+    def test_voice_reply_uses_command_tools(self):
+        """Голосовой ответ сначала пробует команды: «который час» не уходит в API."""
+        src = (Path(__file__).parent / "ui_pyqt.py").read_text(encoding="utf-8")
+        self.assertIn("process_command(text, self.memory, self.brain)", src)
+        self.assertIn("_voice_reply_stream", src)
+
+
+# ======================================================================
+# ТЕСТЫ: barge-in (прерывание озвучки голосом)
+# ======================================================================
+class TestBargeIn(unittest.TestCase):
+    def test_stop_speaking_clears_queue_and_stops_audio(self):
+        """Voice.stop_speaking(): глушит звук, чистит очередь, снимает флаг речи."""
+        import queue
+        from unittest.mock import patch
+        from core.voice import Voice
+
+        v = Voice.__new__(Voice)
+        v.is_speaking = True
+        v.current_volume = 0.5
+        v.last_speech_end = 0.0
+        v._queue = queue.Queue()
+        v._interrupt = __import__("threading").Event()
+        v._queue.put(("фраза 1", "high", "medium"))
+        v._queue.put(("фраза 2", "high", "medium"))
+
+        with patch("core.voice.sd") as sd:
+            drained = v.stop_speaking()
+
+        self.assertEqual(drained, 2, "очередь фраз должна быть очищена")
+        self.assertTrue(v._queue.empty())
+        self.assertFalse(v.is_speaking)
+        self.assertTrue(v._interrupt.is_set(), "флаг прерывания поднят")
+        self.assertTrue(sd.stop.called, "звук должен быть остановлен")
+
+    def test_barge_in_interrupts_tts_and_listens_new_command(self):
+        """Пока Фитц говорит, речь пользователя прерывает TTS и включает Диалог."""
+        import time
+        from core import voice_sdk
+
+        spoken, commands, stopped, states = [], [], [], []
+
+        def record_fn():
+            commands.append(len(commands) + 1)
+            return "расскажи длинную историю" if len(commands) == 1 else "стоп"
+
+        def speak_fn(sentence):
+            spoken.append(sentence)
+            time.sleep(0.25)          # «долгая» озвучка: barge-in успевает сработать
+
+        def probe(frame):
+            # «Речь пользователя» слышна, пока звучит первая реплика Фитца.
+            # (barge_frames требует устойчивой речи, поэтому True должен идти подряд.)
+            if len(commands) > 1:
+                return False
+            return bool(spoken)
+
+        def frames():
+            # имитируем реальный микрофон: кадры приходят по ~20 мс, а не мгновенно
+            for _ in range(200):
+                time.sleep(0.02)
+                yield b"a" * 1024
+
+        loop = voice_sdk.VoiceDialogLoop(
+            None,
+            frame_source=frames,
+            record_fn=record_fn,
+            think_fn=lambda t: ("Долго. Очень долго. Конец истории."
+                                if t.startswith("расскажи") else "Стоп принят."),
+            speak_fn=speak_fn,
+            is_speaking=lambda: bool(spoken),
+            stop_speaking=lambda: stopped.append("stop"),
+            barge_probe=probe,
+            barge_frames=2,
+        )
+        loop.on_state = states.append
+
+        self.assertEqual(loop.run(max_cycles=2), 2)
+        self.assertTrue(stopped, "barge-in обязан вызвать stop_speaking()")
+        self.assertEqual(commands, [1, 2], "после прерывания записана новая команда")
+        self.assertEqual(states.count(voice_sdk.VoiceMode.DIALOG), 2,
+                         "переключение на режим 2 (диалог) произошло дважды")
+        self.assertNotIn("Конец истории.", spoken,
+                         "остаток прерванной озвучки не должен звучать")
+        self.assertIn("Стоп принят.", spoken,
+                      "новая команда после прерывания должна быть озвучена")
+
+
+# ======================================================================
+# ТЕСТЫ: оптимизация голосового цикла (потоковый STT, прогрев, стриминг)
+# ======================================================================
+class TestVoiceLatency(unittest.TestCase):
+    """Распознавание идёт параллельно записи, модели прогреты, TTS не буферизует."""
+
+    def test_streaming_stt_recognizes_during_recording(self):
+        """Модель запускается, пока команда ещё пишется, и финал не пересчитывается."""
+        import time
+        from core import voice_sdk
+
+        calls, partial = [], []
+
+        def asr(audio):
+            calls.append(len(audio))
+            return "готово"
+
+        streamer = voice_sdk.StreamingSTT(asr, chunk_seconds=0.32,
+                                          on_partial=partial.append)
+        frame = (b"\x01\x00") * 512          # 512 сэмплов = 32 мс
+        for _ in range(10):                  # ровно один чанк (0.32 с)
+            streamer.push(frame)
+
+        deadline = time.time() + 2.0
+        while streamer._worker is not None and time.time() < deadline:
+            time.sleep(0.01)
+
+        self.assertEqual(len(calls), 1, "распознавание должно идти во время записи")
+        self.assertEqual(partial, ["готово"])
+        self.assertEqual(streamer.finalize(), "готово")
+        self.assertEqual(len(calls), 1, "финальный проход не нужен — результат уже покрыт")
+
+    def test_vad_reports_speech_start_and_end(self):
+        """VAD сообщает о начале и конце речи, а в STT отдаёт только речь."""
+        import numpy as np
+        from core import voice_sdk
+
+        silence = np.zeros(voice_sdk.VAD_FRAME, dtype=np.int16).tobytes()
+        speech = (np.ones(voice_sdk.VAD_FRAME, dtype=np.int16) * 3000).tobytes()
+        probs = iter([0.0] * 2 + [0.9] * 4 + [0.0] * 4)
+
+        started, ended, fed = [], [], []
+        rec = voice_sdk.SileroVADRecorder(
+            silence_ms=64, min_speech_ms=64,
+            prob_fn=lambda frame: next(probs, 0.0),
+            on_frame=fed.append,
+            on_speech_start=lambda: started.append(1),
+            on_speech_end=lambda: ended.append(1),
+        )
+        rec.record(frame_source=lambda: iter([silence] * 2 + [speech] * 4 + [silence] * 4),
+                   write_wav=False)
+
+        self.assertEqual(len(started), 1, "начало речи сообщается один раз")
+        self.assertEqual(len(ended), 1, "конец речи сообщается один раз")
+        # В STT уходит только речь: 2 кадра pre-roll + 4 кадра речи; тишина — нет,
+        # иначе финальный результат пришлось бы пересчитывать.
+        self.assertEqual(len(fed), 6)
+
+    def test_record_until_silence_streaming_returns_text(self):
+        """record_until_silence с asr_fn отдаёт текст (без WAV) и не плодит файлы."""
+        import numpy as np
+        from core import voice_sdk
+
+        silence = np.zeros(voice_sdk.VAD_FRAME, dtype=np.int16).tobytes()
+        speech = (np.ones(voice_sdk.VAD_FRAME, dtype=np.int16) * 3000).tobytes()
+        probs = iter([0.0] * 2 + [0.9] * 6 + [0.0] * 20)
+        seen = []
+
+        def asr(audio):
+            seen.append(len(audio))
+            return "включи музыку"
+
+        voice_dir = Path("data/voice")
+        before = set(voice_dir.glob("cmd_*.wav")) if voice_dir.exists() else set()
+
+        result = voice_sdk.record_until_silence(
+            frame_source=lambda: iter([silence] * 2 + [speech] * 6 + [silence] * 20),
+            prob_fn=lambda frame: next(probs, 0.0),
+            asr_fn=asr, stream_stt=True, silence_ms=64, min_speech_ms=64,
+        )
+        self.assertEqual(result, "включи музыку")
+        self.assertTrue(seen, "распознавание вызывалось")
+        after = set(voice_dir.glob("cmd_*.wav")) if voice_dir.exists() else set()
+        self.assertEqual(before, after, "потоковый режим не пишет WAV на диск")
+
+    def test_streaming_tts_flushes_on_newline(self):
+        """Перевод строки — граница предложения: не ждём точку в конце абзаца."""
+        from core import voice_sdk
+
+        spoken = []
+        tts = voice_sdk.StreamingTTS(speak_fn=spoken.append)
+        self.assertEqual(tts.feed("Первая строка\nВторая"), ["Первая строка"])
+        self.assertEqual(spoken, ["Первая строка"])
+
+    def test_voice_warmup_requires_loaded_silero(self):
+        """Прогрев TTS безопасен, если Silero не загружен."""
+        from core.voice import Voice
+
+        v = Voice.__new__(Voice)
+        v.engine_type = "none"
+        v.model = None
+        self.assertFalse(v.warmup())
+
+    def test_vad_warmup_is_safe_without_model(self):
+        """Прогрев VAD не падает, если модель недоступна."""
+        from core import voice_sdk
+
+        rec = voice_sdk.SileroVADRecorder()
+        rec.load_model = lambda: None
+        self.assertFalse(rec.warmup())
+
+
+class TestBrainStream(unittest.TestCase):
+    """Brain.ask_stream отдаёт ответ кусками, сохраняя контекст и личность."""
+
+    def test_brain_ask_stream_includes_tools_and_streams_pieces(self):
+        from unittest.mock import MagicMock
+        from core.brain import Brain
+
+        brain = MagicMock(spec=Brain)
+        brain.api = MagicMock(enabled=True)
+        brain._chat_model = "test-model"
+        brain._build_system_context.return_value = "Ты — Фитц. open_app, run_command"
+        brain._context_window_for_api.return_value = []
+        brain.get_context.return_value = []
+        brain.api.ask_stream.return_value = iter(["Привет. ", "Как дела?"])
+        brain._last_was_fallback = False
+        brain._log = lambda *a, **k: None
+
+        pieces = list(Brain.ask_stream(brain, "привет"))
+        self.assertEqual(pieces, ["Привет. ", "Как дела?"])
+        prompt = brain.api.ask_stream.call_args[0][0]
+        self.assertIn("open_app", prompt, "контекст с инструментами должен уходить в API")
+
+    def test_brain_ask_stream_without_api_falls_back(self):
+        from unittest.mock import MagicMock
+        from core.brain import Brain
+
+        brain = MagicMock(spec=Brain)
+        brain.api = MagicMock(enabled=False)
+        brain._local_fallback.return_value = "Я на связи."
+        brain._log = lambda *a, **k: None
+
+        self.assertEqual(list(Brain.ask_stream(brain, "привет")), ["Я на связи."])
+        self.assertTrue(brain._last_was_fallback)

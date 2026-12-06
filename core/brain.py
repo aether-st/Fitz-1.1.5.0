@@ -537,6 +537,22 @@ class Brain:
             except Exception:
                 _blog.debug("пропущено в brain (строка 493)")
 
+        # ===== ИНСТРУМЕНТЫ: что Фитц реально умеет делать с ПК =====
+        # Без этого блока модель отвечает «я не могу открыть/запустить» и инструменты
+        # (open_app, run_command, read_file) остаются мёртвым кодом.
+        parts.append(
+            "У тебя ЕСТЬ доступ к компьютеру создателя через инструменты: "
+            "open_app(name) — открыть браузер или приложение; "
+            "run_command(cmd) — выполнить безопасную команду; "
+            "read_file(path) — прочитать файл; "
+            "search_web(query) — поиск в интернете; "
+            "take_screenshot() — снимок экрана; "
+            "play_music(mood) — музыка; "
+            "window_control(action, name) — окна. "
+            "Никогда не отвечай «я не могу открыть», «у меня нет доступа», "
+            "«я только чат» — действие выполняется инструментом."
+        )
+
         return ". ".join(parts)
 
     def _ask_with_retry(self, enriched: str, ctx: list,
@@ -604,6 +620,40 @@ class Brain:
 
         self._last_was_fallback = True
         return self._local_fallback(text)
+
+    def ask_stream(self, text: str, max_tokens: int = 1000):
+        """
+        Потоковый ответ: куски приходят от API и сразу уходят в TTS —
+        ждать весь текст не нужно. Контекст и личность те же, что у ask().
+
+        Первое предложение озвучивается, пока модель ещё пишет остальное.
+        Рефлексия/кэш для потока не применяются (ответ нельзя переспросить,
+        не показав его пользователю).
+        """
+        if not text or not text.strip():
+            self._last_was_fallback = True
+            yield "Я не понял. Повтори проще."
+            return
+
+        if self.api and self.api.enabled:
+            try:
+                ctx = self._context_window_for_api() or self.get_context(6, query=text)
+                system_ctx = self._build_system_context(text)
+                enriched = f"[Контекст: {system_ctx}]\n\n{text}" if system_ctx else text
+                produced = False
+                for piece in self.api.ask_stream(enriched, context=ctx,
+                                                 max_tokens=max_tokens,
+                                                 model=self._chat_model):
+                    if piece:
+                        produced = True
+                        yield piece
+                if produced:
+                    return
+            except Exception as e:
+                self._log(f"ask_stream: исключение: {e!r}")
+
+        self._last_was_fallback = True
+        yield self._local_fallback(text)
 
     # ============================================================
     # САМОРЕФЛЕКСИЯ
