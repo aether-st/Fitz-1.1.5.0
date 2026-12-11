@@ -2,8 +2,8 @@
 # Установка:  pip install -r requirements-windows.txt
 
 # Core
-PyQt6>=6.5
-numpy>=1.24
+PyQt6>=6.12.1
+numpy>=2.5.5
 python-dotenv
 
 # Голос (Silero TTS)
@@ -14,7 +14,7 @@ speech_recognition
 pyttsx3
 
 # Зрение (скриншоты)
-Pillow>=10.0
+Pillow>=13.0.0
 mss
 pyautogui
 
@@ -25,7 +25,7 @@ pygame
 # logging — стандартная библиотека
 
 # Сборка exe
-pyinstaller>=6.0
+pyinstaller>=6.22.3
 
 # Опционально (Minecraft-бот — Node.js, не Python)
 # node.js должен быть установлен отдельно
