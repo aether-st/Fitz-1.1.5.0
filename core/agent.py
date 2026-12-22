@@ -3,7 +3,6 @@ agent.py — FitzAgent 1.6.0 «Джарвис».
 Агентная архитектура: получает задачу → разбивает на шаги → выполняет → проверяет → ретраи.
 Заменяет прямой вызов senior_act: ui_pyqt вызывает FitzAgent.process(text).
 """
-import time
 import json
 import re
 import threading
@@ -35,17 +34,26 @@ _PLANNING_PROMPT = """\
 class FitzAgent:
     """Агент: планирует и выполняет многошаговые задачи с ретраями."""
 
-    def __init__(self, brain, execute_tool, max_retries: int = 2, max_steps: int = 5):
+    def __init__(self, brain, execute_tool, max_retries: int = 2, max_steps: int = 5,
+                 history_limit: int = 100, retry_delay: float = 0.5):
         self.brain = brain          # core.brain.Brain (для ask)
         self.execute_tool = execute_tool  # функция tool -> str (из ui_pyqt)
         self.max_retries = max_retries
         self.max_steps = max_steps
+        self.history_limit = history_limit  # 0/None — без ограничения
+        self.retry_delay = retry_delay      # пауза между попытками, сек
         self.history = []           # список последних выполненных шагов
-        self._stop_requested = threading.Event()
+        self._lock = threading.Lock()
+        # У каждого запуска process() свой Event отмены: параллельный запуск
+        # не сбрасывает отмену уже идущей задачи (кнопка «Стоп»).
+        self._active_stops = set()
 
     def request_stop(self):
         """Просит агента прервать задачу между шагами (кнопка «Стоп»)."""
-        self._stop_requested.set()
+        with self._lock:
+            stops = list(self._active_stops)
+        for stop in stops:
+            stop.set()
 
     # ============================================================
     # ОСНОВНОЙ ВХОД
@@ -59,27 +67,37 @@ class FitzAgent:
             return self._fallback_say("Пустая задача.")
 
         _log.info("agent.process: %r", text[:120])
-        self._stop_requested.clear()
+        stop_event = threading.Event()
+        with self._lock:
+            self._active_stops.add(stop_event)
+        try:
+            # 1. Планирование через API
+            steps = self._plan(text)
+            if not steps:
+                _log.warning("нет плана — fallback")
+                return self._fallback_say(text)
+            steps = steps[:self.max_steps]
 
-        # 1. Планирование через API
-        steps = self._plan(text)
-        if not steps:
-            _log.warning("нет плана — fallback")
-            return self._fallback_say(text)
-        steps = steps[:self.max_steps]
+            # 2. Выполнение шагов с ретраями
+            results = []
+            for step in steps:
+                if stop_event.is_set():
+                    results.append("⛔ Остановлено пользователем.")
+                    break
+                res = self._execute_with_retry(step, stop_event)
+                results.append(res)
+                self._record_history(step, res)
+                # Отмена могла прийти прямо во время выполнения инструмента.
+                if stop_event.is_set():
+                    if "⛔" not in str(res):
+                        results.append("⛔ Остановлено пользователем.")
+                    break
 
-        # 2. Выполнение шагов с ретраями
-        results = []
-        for i, step in enumerate(steps):
-            if self._stop_requested.is_set():
-                results.append("⛔ Остановлено пользователем.")
-                break
-            res = self._execute_with_retry(step)
-            results.append(res)
-            self.history.append({"step": step, "result": res})
-
-        # 3. Финальная проверка результата
-        return self._summarize(text, results)
+            # 3. Финальная проверка результата
+            return self._summarize(text, results)
+        finally:
+            with self._lock:
+                self._active_stops.discard(stop_event)
 
     def _think(self, task: str) -> str:
         """Chain of Thought: короткий план до выбора инструмента. Не JSON, просто текст."""
@@ -136,11 +154,14 @@ class FitzAgent:
     # ============================================================
     # ВЫПОЛНЕНИЕ С РЕТРАЕМ
     # ============================================================
-    def _execute_with_retry(self, step: dict) -> str:
+    def _execute_with_retry(self, step: dict, stop_event: threading.Event = None) -> str:
         """Выполняет шаг. При ошибке пробует другой путь (say)."""
         tool = step.get("tool", "say")
+        stop_event = stop_event or threading.Event()
 
         for attempt in range(self.max_retries + 1):
+            if stop_event.is_set():
+                return "⛔ Остановлено пользователем."
             try:
                 result = self.execute_tool(step)
                 if result and not str(result).startswith(("⚠️", "⛔", "❌")):
@@ -149,18 +170,31 @@ class FitzAgent:
                 _log.warning("шаг %s не удался (попытка %d): %s",
                              tool, attempt + 1, str(result)[:100])
                 if attempt < self.max_retries:
-                    time.sleep(0.5)
+                    self._sleep_interruptible(stop_event, self.retry_delay)
                     continue
                 return str(result)
             except Exception as e:
                 _log.warning("шаг %s: исключение (попытка %d): %s",
                              tool, attempt + 1, e)
                 if attempt < self.max_retries:
-                    time.sleep(0.5)
+                    self._sleep_interruptible(stop_event, self.retry_delay)
                     continue
                 return f"⚠️ Шаг {tool} не удался: {e}"
 
         return f"⚠️ Инструмент {tool} недоступен."
+
+    def _sleep_interruptible(self, stop_event: threading.Event, seconds: float):
+        """Пауза между ретраями, прерываемая запросом остановки."""
+        if seconds and seconds > 0:
+            stop_event.wait(seconds)
+
+    def _record_history(self, step: dict, result: str):
+        """Потокобезопасно добавляет шаг в историю, не давая ей расти бесконечно."""
+        with self._lock:
+            self.history.append({"step": step, "result": result})
+            limit = self.history_limit
+            if limit and len(self.history) > limit:
+                del self.history[:len(self.history) - limit]
 
     # ============================================================
     # ИТОГ
